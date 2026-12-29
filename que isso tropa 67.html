@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Duelo de Grau</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{font-family:system-ui,sans-serif;background:#14121f;color:#fff;min-height:100dvh;display:flex;justify-content:center;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+main{width:100%;max-width:720px;padding:16px;text-align:center}
+h1{font-size:2.2rem;font-style:italic;color:#ffd23f;margin:12px 0}
+.tela{display:none}.tela.on{display:block}
+button,input,select{font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px;width:100%;margin-top:10px}
+button{background:#ffd23f;color:#14121f;cursor:pointer;touch-action:none}
+button.sec{background:#34304d;color:#fff}
+input{text-align:center;text-transform:uppercase;letter-spacing:6px;font-size:1.4rem}
+#codigo{font-size:3rem;letter-spacing:10px;font-weight:900;color:#4ee39a;margin:16px 0;user-select:text;-webkit-user-select:text}
+#placar{display:flex;justify-content:space-between;font-weight:700}
+#visor{position:relative;width:100%;height:min(56dvh,520px);min-height:300px;margin-top:8px;border-radius:12px;overflow:hidden;background:#8fd0ff}
+#visor canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+#msg{min-height:3em;margin-top:8px;font-weight:700}
+#controles{display:flex;gap:10px}
+#acel{flex:2;height:90px;background:#4ee39a}
+#freio{flex:1;height:90px;background:#ff5d5d}
+p{opacity:.8;margin-top:10px}
+</style>
+</head>
+<body>
+<main>
+<h1>DUELO DE GRAU 🏍️</h1>
+
+<section id="menu" class="tela on">
+  <input id="nome" maxlength="10" placeholder="SEU NOME">
+  <select id="rounds"><option value="3">3 rounds</option><option value="5" selected>5 rounds</option><option value="7">7 rounds</option></select>
+  <button id="criar">CRIAR SALA</button>
+  <input id="entrada" maxlength="5" placeholder="CÓDIGO" autocomplete="off">
+  <button id="entrar">ENTRAR NA SALA</button>
+  <button id="treino" class="sec">TREINAR SOZINHO</button>
+  <p id="aviso"></p>
+</section>
+
+<section id="espera" class="tela">
+  <p>Manda esse código pro seu parceiro:</p>
+  <div id="codigo"></div>
+  <button id="copiar">COPIAR CÓDIGO</button>
+  <button class="sec voltar">CANCELAR</button>
+  <p>Esperando o adversário...</p>
+</section>
+
+<section id="jogo" class="tela">
+  <div id="placar"><span id="p1"></span><span id="rd"></span><span id="p2"></span></div>
+  <div id="visor"><canvas id="cena"></canvas><canvas id="hud"></canvas></div>
+  <div id="msg"></div>
+  <div id="controles"><button id="freio">FREIO</button><button id="acel">ACELERA</button></div>
+  <button id="revanche" style="display:none">JOGAR DE NOVO</button>
+  <button class="sec voltar">SAIR</button>
+  <p>Segura ACELERA pra empinar e dosa no FREIO. No PC: W dá o grau e S freia.</p>
+</section>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PREFIXO = "duelograu-";
+const LIMITE = 100; // ângulo em que a moto capota
+
+let peer, conn, host = false, solo = false;
+let eu, rival, total = 5, round = 0;
+let fase = "parado"; // parado | contagem | jogando | esperando | fim
+let inicioContagem = 0, acel = false, freio = false, ultimoEnvio = 0, recorde = 0, timer;
+
+const novoJogador = nome => ({nome, a:0, w:0, t:0, d:0, dv:0, subiu:false, caiu:false, motivo:"", vitorias:0});
+const tela = id => document.querySelectorAll(".tela").forEach(s => s.classList.toggle("on", s.id === id));
+const meuNome = () => $("nome").value.trim() || (host ? "Jogador 1" : "Jogador 2");
+const enviar = d => { if (conn && conn.open) conn.send(d); };
+const msg = t => $("msg").textContent = t;
+
+function sair(aviso = "") {
+  clearTimeout(timer);
+  fase = "parado"; acel = freio = false;
+  const p = peer; peer = conn = null;
+  if (p) p.destroy();
+  $("aviso").textContent = aviso;
+  tela("menu");
+}
+
+function gerarCodigo() {
+  const letras = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // sem 0/O e 1/I/L
+  return Array.from({length:5}, () => letras[Math.floor(Math.random() * letras.length)]).join("");
+}
+
+function semPeer() {
+  if (window.Peer) return false;
+  $("aviso").textContent = "Não carregou o multiplayer. Confira a internet e recarregue.";
+  return true;
+}
+
+function erroPeer(e) {
+  sair(e.type === "peer-unavailable" ? "Sala não encontrada. Confira o código." : "Erro de conexão (" + e.type + "). Tente de novo.");
+}
+
+$("criar").onclick = () => {
+  if (semPeer()) return;
+  sair(); host = true; solo = false;
+  const codigo = gerarCodigo();
+  $("codigo").textContent = codigo;
+  tela("espera");
+  peer = new Peer(PREFIXO + codigo);
+  peer.on("connection", c => {
+    if (conn) { c.on("open", () => { c.send({tipo:"cheia"}); setTimeout(() => c.close(), 500); }); return; }
+    ligar(c);
+  });
+  peer.on("error", e => e.type === "unavailable-id" ? $("criar").click() : erroPeer(e));
+};
+
+$("entrar").onclick = () => {
+  if (semPeer()) return;
+  const codigo = $("entrada").value.trim().toUpperCase();
+  if (codigo.length !== 5) { $("aviso").textContent = "O código tem 5 caracteres."; return; }
+  sair("Conectando..."); host = false; solo = false;
+  peer = new Peer();
+  peer.on("open", () => ligar(peer.connect(PREFIXO + codigo, {reliable:true})));
+  peer.on("error", erroPeer);
+  timer = setTimeout(() => sair("Não deu pra conectar. Tente de novo ou troque de rede."), 15000);
+};
+
+function ligar(c) {
+  conn = c;
+  c.on("open", () => { if (!host) { clearTimeout(timer); enviar({tipo:"ola", nome:meuNome()}); } });
+  c.on("data", receber);
+  c.on("close", () => { if (conn === c) sair("O adversário saiu da sala."); });
+}
+
+function receber(d) {
+  if (d.tipo === "cheia") sair("Essa sala já está cheia.");
+  else if (d.tipo === "ola" && host) {
+    const nome = String(d.nome).slice(0, 10);
+    total = Number($("rounds").value);
+    enviar({tipo:"partida", nome:meuNome(), total});
+    comecarPartida(nome);
+    proximoRound();
+  }
+  else if (d.tipo === "partida" && !host) { total = d.total; comecarPartida(String(d.nome).slice(0, 10)); }
+  else if (d.tipo === "round" && !host) iniciarRound(d.n);
+  else if (d.tipo === "estado" && d.n === round) {
+    Object.assign(rival, {a:d.a, t:d.t, d:d.d, caiu:d.caiu, motivo:d.motivo});
+    if (host) checarFim();
+  }
+  else if (d.tipo === "resultado" && !host) mostrarResultado(d.vencedor, d.tHost, d.tConv);
+}
+
+function comecarPartida(nomeRival) {
+  eu = novoJogador(meuNome()); rival = novoJogador(nomeRival);
+  round = 0;
+  $("revanche").style.display = "none";
+  tela("jogo");
+}
+
+function proximoRound() {
+  const n = round + 1;
+  enviar({tipo:"round", n});
+  iniciarRound(n);
+}
+
+function iniciarRound(n) {
+  if (n === 1) { eu.vitorias = 0; if (rival) rival.vitorias = 0; $("revanche").style.display = "none"; }
+  round = n;
+  for (const j of [eu, rival]) if (j) Object.assign(j, {a:0, w:0, t:0, d:0, dv:0, subiu:false, caiu:false, motivo:""});
+  fase = "contagem";
+  inicioContagem = performance.now();
+  placar();
+}
+
+function placar() {
+  $("p1").textContent = eu.nome + (solo ? "" : ": " + eu.vitorias);
+  $("p2").textContent = solo ? "Recorde: " + recorde.toFixed(1) + "s" : rival.nome + ": " + rival.vitorias;
+  $("rd").textContent = solo ? "Treino" : "Round " + round + "/" + total;
+}
+
+function fisica(dt) {
+  if (!eu.subiu) eu.espera = (eu.espera || 0) + dt;
+  else { eu.t += dt; eu.espera = 0; }
+  // quanto mais tempo no grau, mais a moto balança
+  const balanco = eu.subiu ? (Math.random() - .5) * (180 + eu.t * 45) : 0;
+  eu.w += ((acel ? 170 : -130) - (freio ? 220 : 0) + (eu.a - 55) * 1.6 + balanco) * dt;
+  eu.w *= Math.max(0, 1 - 1.4 * dt);
+  eu.a += eu.w * dt;
+  if (eu.a > 12) eu.subiu = true;
+  if (eu.a >= LIMITE) cair("Capotou!");
+  else if (eu.a <= 0) {
+    eu.a = 0; eu.w = 0;
+    if (eu.subiu) cair("Desceu a frente!");
+    else if (eu.espera > 5) cair("Não saiu do chão!");
+  }
+}
+
+function cair(motivo) {
+  eu.caiu = true; eu.motivo = motivo;
+  fase = "esperando";
+  enviarEstado();
+  if (solo) {
+    recorde = Math.max(recorde, eu.t); placar();
+    msg(motivo + " " + eu.t.toFixed(2) + "s. Toque em ACELERA pra ir de novo.");
+    fase = "fim";
+  } else if (host) checarFim();
+}
+
+function enviarEstado() {
+  enviar({tipo:"estado", n:round, a:eu.a, t:eu.t, d:eu.d, caiu:eu.caiu, motivo:eu.motivo});
+}
+
+// só o dono da sala decide o resultado
+function checarFim() {
+  if (fase !== "esperando" || !eu.caiu || !rival.caiu) return;
+  const a = Math.round(eu.t * 100), b = Math.round(rival.t * 100);
+  const vencedor = a === b ? "empate" : a > b ? "host" : "conv";
+  enviar({tipo:"resultado", vencedor, tHost:eu.t, tConv:rival.t});
+  mostrarResultado(vencedor, eu.t, rival.t);
+}
+
+function mostrarResultado(vencedor, tHost, tConv) {
+  const meu = host ? "host" : "conv";
+  if (vencedor !== "empate") (vencedor === meu ? eu : rival).vitorias++;
+  placar();
+  const tempos = (host ? tHost : tConv).toFixed(2) + "s x " + (host ? tConv : tHost).toFixed(2) + "s";
+  const texto = vencedor === "empate" ? "Empate!" : vencedor === meu ? "Round seu! 🔥" : "Round do adversário.";
+  fase = "fim";
+  if (round < total) {
+    msg(texto + " " + tempos + " · próximo round já vai...");
+    if (host) timer = setTimeout(proximoRound, 3500);
+  } else {
+    const final = eu.vitorias === rival.vitorias ? "Partida empatada!" : eu.vitorias > rival.vitorias ? "VOCÊ É O REI DO GRAU! 👑" : "Deu " + rival.nome + " dessa vez.";
+    msg(texto + " " + tempos + " · " + final);
+    if (host) $("revanche").style.display = "block";
+  }
+}
+
+// ---------- CIDADE 3D ----------
+const MX = 60, MZ = 40, CURVA = 14; // tamanho do circuito
+const RX = MX - CURVA, RZ = MZ - CURVA, ARCO = Math.PI / 2 * CURVA;
+const trechos = [2*RX, ARCO, 2*RZ, ARCO, 2*RX, ARCO, 2*RZ, ARCO];
+const VOLTA = trechos.reduce((a, b) => a + b);
+
+// posição e direção na rua depois de andar d metros
+function rua(d) {
+  d = ((d % VOLTA) + VOLTA) % VOLTA;
+  let i = 0;
+  while (d > trechos[i]) d -= trechos[i++];
+  const lado = i >> 1, ang = -Math.PI/2 + lado * Math.PI/2; // normal pra fora
+  const cantos = [[RX,-RZ], [RX,RZ], [-RX,RZ], [-RX,-RZ]];
+  if (i % 2) { // curva
+    const t = ang + d / CURVA, c = cantos[lado];
+    return {x:c[0] + Math.cos(t)*CURVA, z:c[1] + Math.sin(t)*CURVA, fx:-Math.sin(t), fz:Math.cos(t)};
+  }
+  const de = cantos[(lado + 3) % 4], fx = -Math.sin(ang), fz = Math.cos(ang);
+  return {x:de[0] + Math.cos(ang)*CURVA + fx*d, z:de[1] + Math.sin(ang)*CURVA + fz*d, fx, fz};
+}
+
+const renderer = new THREE.WebGLRenderer({canvas:$("cena"), antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+const cena = new THREE.Scene();
+cena.background = new THREE.Color("#8fd0ff");
+cena.fog = new THREE.Fog("#8fd0ff", 60, 170);
+const camera = new THREE.PerspectiveCamera(60, 1, .1, 400);
+cena.add(new THREE.HemisphereLight("#ffffff", "#66605a", .85));
+const sol = new THREE.DirectionalLight("#fff2cc", .6);
+sol.position.set(30, 60, 20); cena.add(sol);
+
+const material = c => new THREE.MeshLambertMaterial({color:c});
+function peca(geo, mat, x, y, z, pai = cena) {
+  const m = new THREE.Mesh(geo, typeof mat === "string" ? material(mat) : mat);
+  m.position.set(x, y, z); pai.add(m); return m;
+}
+const caixa = (w, h, l) => new THREE.BoxGeometry(w, h, l);
+
+peca(caixa(500, 1, 500), "#8d8f86", 0, -.55, 0);
+
+// asfalto, calçadas e faixas
+function fita(de, ate, y, cor) {
+  const v = [], idx = [], N = 300;
+  for (let i = 0; i <= N; i++) {
+    const p = rua(i / N * VOLTA * .99999);
+    for (const o of [de, ate]) v.push(p.x - p.fz*o, y, p.z + p.fx*o);
+    if (i < N) { const k = i*2; idx.push(k, k+1, k+2, k+1, k+3, k+2); }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
+  geo.setIndex(idx);
+  peca(geo, new THREE.MeshBasicMaterial({color:cor, side:THREE.DoubleSide}), 0, 0, 0);
+}
+fita(-7.2, 7.2, .01, "#c9c4b8");
+fita(-4.2, 4.2, .03, "#3a3b42");
+for (const o of [-4, 3.85]) fita(o, o + .15, .05, "#ffd23f");
+const tracejado = caixa(2.4, .02, .2);
+for (let d = 0; d < VOLTA - 3; d += 5) {
+  const p = rua(d);
+  peca(tracejado, "#ffffff", p.x, .06, p.z).rotation.y = Math.atan2(-p.fz, p.fx);
+}
+for (let k = -3.5; k <= 3.5; k += 1) peca(caixa(3, .02, .5), "#ffffff", 0, .07, -MZ + k); // largada
+
+// prédios com janelas, fora da rua
+function janelas(cor) {
+  const c = document.createElement("canvas"); c.width = c.height = 64;
+  const x = c.getContext("2d");
+  x.fillStyle = cor; x.fillRect(0, 0, 64, 64);
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    x.fillStyle = (i*3 + j*5) % 7 ? "#31435f" : "#ffe9a0";
+    x.fillRect(i*16 + 4, j*16 + 3, 8, 10);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+const tintas = ["#e8a07a","#d8d2c4","#8fb6c9","#c9736b","#b9a6d3","#e6c35c","#8fbf95"];
+const texturas = tintas.map(janelas);
+const predios = [];
+let semente = 7; // mesma cidade pros dois jogadores
+const sorte = () => (semente = (semente * 16807) % 2147483647) / 2147483647;
+const distRua = (x, z) => {
+  const qx = Math.abs(x) - RX, qz = Math.abs(z) - RZ;
+  return Math.abs(Math.hypot(Math.max(qx, 0), Math.max(qz, 0)) + Math.min(Math.max(qx, qz), 0) - CURVA);
+};
+for (let x = -102; x <= 102; x += 12) for (let z = -84; z <= 84; z += 12) {
+  const alt = 5 + sorte()*18, n = Math.floor(sorte()*tintas.length);
+  if (distRua(x, z) < 12) continue;
+  const tex = texturas[n].clone(); tex.needsUpdate = true;
+  tex.repeat.set(2, Math.max(1, Math.round(alt / 6)));
+  const lado = new THREE.MeshLambertMaterial({map:tex}), teto = material("#6d6a66");
+  peca(caixa(9, alt, 9), [lado, lado, teto, teto, lado, lado], x, alt/2, z);
+  predios.push([x, z]);
+}
+// postes e árvores na calçada
+for (let d = 6; d < VOLTA; d += 16) {
+  const p = rua(d), o = -6.6, x = p.x - p.fz*o, z = p.z + p.fx*o;
+  peca(caixa(.18, 5, .18), "#444444", x, 2.5, z);
+  peca(caixa(.6, .3, .6), "#fff3a8", x, 5.1, z);
+  const q = rua(d + 8), ax = q.x - q.fz*6.6, az = q.z + q.fx*6.6;
+  peca(caixa(.35, 1.6, .35), "#7a5231", ax, .8, az);
+  peca(new THREE.SphereGeometry(1, 8, 6), "#3f9b52", ax, 2.2, az);
+}
+
+// moto com piloto: a roda de trás é o eixo do grau
+function criarMoto(cor) {
+  const base = new THREE.Group(), corpo = new THREE.Group();
+  corpo.position.y = .5; base.add(corpo); cena.add(base);
+  const pneu = new THREE.TorusGeometry(.38, .13, 8, 20), aro = caixa(.66, .07, .07);
+  const rodas = [0, 1.6].map(x => {
+    const r = new THREE.Group(); r.position.x = x; corpo.add(r);
+    peca(pneu, "#151515", 0, 0, 0, r);
+    peca(aro, "#cccccc", 0, 0, 0, r); peca(aro, "#cccccc", 0, 0, 0, r).rotation.z = Math.PI/2;
+    return r;
+  });
+  const barra = (a, b, grossura, c) => {
+    const u = new THREE.Vector3(...a), v = new THREE.Vector3(...b), dir = v.clone().sub(u);
+    const m = peca(caixa(grossura, dir.length(), grossura), c, 0, 0, 0, corpo);
+    m.position.copy(u).add(v).multiplyScalar(.5);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  };
+  peca(caixa(.9, .32, .36), cor, .85, .38, 0, corpo);
+  peca(caixa(.7, .14, .3), "#222222", .35, .52, 0, corpo);
+  peca(caixa(.5, .4, .3), "#777777", .8, .08, 0, corpo);
+  barra([0,0,0], [.8,.15,0], .12, "#555555");
+  barra([1.6,0,0], [1.2,.85,0], .12, "#999999");
+  barra([1.2,.85,-.4], [1.2,.85,.4], .07, "#222222");
+  for (const z of [-.2, .2]) {
+    barra([.4,.62,z], [.95,.55,z], .18, "#2b3a67");
+    barra([.95,.55,z], [.85,0,z], .15, "#2b3a67");
+    barra([.6,1.25,z*1.4], [1.2,.87,z*1.6], .12, cor);
+  }
+  barra([.4,.65,0], [.68,1.32,0], .34, cor);
+  peca(new THREE.SphereGeometry(.26, 14, 10), cor, .76, 1.62, 0, corpo);
+  peca(caixa(.14, .13, .36), "#111111", .97, 1.62, 0, corpo);
+  return {base, corpo, rodas};
+}
+const motos = [criarMoto("#ff3d7f"), criarMoto("#7b4dff")]; // dono da sala é rosa
+
+function colocar(m, j, faixa, distancia) {
+  const p = rua(distancia);
+  m.base.position.set(p.x - p.fz*faixa, 0, p.z + p.fx*faixa);
+  m.base.rotation.y = Math.atan2(-p.fz, p.fx);
+  m.corpo.rotation.z = (j.motivo === "Capotou!" ? 130 : j.a) * Math.PI / 180;
+  m.rodas.forEach(r => r.rotation.z = -distancia / .5);
+}
+
+const hud = $("hud"), g = hud.getContext("2d");
+const alvo = new THREE.Vector3();
+
+function mapa(w) {
+  const lw = Math.min(150, w * .36), lh = lw * .76, e = lw / 160, x0 = w - lw - 8, y0 = 8;
+  const px = x => x0 + lw/2 + x*e, pz = z => y0 + lh/2 + z*e;
+  g.save();
+  g.beginPath(); g.rect(x0, y0, lw, lh); g.fillStyle = "#14121fd0"; g.fill(); g.clip();
+  g.fillStyle = "#6b6880";
+  for (const [x, z] of predios) g.fillRect(px(x) - 4*e, pz(z) - 4*e, 8*e, 8*e);
+  g.beginPath();
+  for (let d = 0; d <= VOLTA; d += 4) { const p = rua(d); g.lineTo(px(p.x), pz(p.z)); }
+  g.closePath(); g.strokeStyle = "#fff"; g.lineWidth = 3; g.stroke();
+  const ponto = (j, cor) => { const p = rua(j.d); g.beginPath(); g.arc(px(p.x), pz(p.z), 5, 0, 7); g.fillStyle = cor; g.fill(); };
+  if (!solo) ponto(rival, host ? "#7b4dff" : "#ff3d7f");
+  ponto(eu, host || solo ? "#ff3d7f" : "#7b4dff");
+  g.restore();
+}
+
+function desenhar(dt) {
+  const w = hud.clientWidth, h = hud.clientHeight, dpr = devicePixelRatio;
+  if (hud.width !== Math.round(w*dpr) || hud.height !== Math.round(h*dpr)) {
+    hud.width = Math.round(w*dpr); hud.height = Math.round(h*dpr);
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h; camera.fov = w < h ? 74 : 60; camera.updateProjectionMatrix();
+  }
+  const meu = host || solo ? 0 : 1, faixa = meu ? 1.8 : -1.8;
+  colocar(motos[meu], eu, faixa, eu.d);
+  motos[1 - meu].base.visible = !solo;
+  if (!solo) {
+    rival.dv = Math.abs(rival.d - rival.dv) > 20 ? rival.d : rival.dv + (rival.d - rival.dv) * Math.min(1, dt*10);
+    colocar(motos[1 - meu], rival, -faixa, rival.dv);
+  }
+  const atras = rua(eu.d - 4.6), frente = rua(eu.d + 1.6), lado = faixa * 2.7;
+  camera.position.set(atras.x - atras.fz*lado, 3, atras.z + atras.fx*lado);
+  alvo.set(frente.x - frente.fz*faixa*.4, 1.1, frente.z + frente.fx*faixa*.4);
+  camera.lookAt(alvo);
+  renderer.render(cena, camera);
+
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  mapa(w);
+  g.fillStyle = "#14121fd0"; g.fillRect(8, 8, 150, solo ? 34 : 60);
+  g.font = "bold 16px system-ui"; g.textAlign = "left";
+  g.fillStyle = "#fff"; g.fillText("Você: " + eu.t.toFixed(2) + "s", 16, 31);
+  if (!solo) g.fillText((rival.caiu ? "✖ " : "") + rival.nome + ": " + rival.t.toFixed(2) + "s", 16, 57);
+  const alt = h * .45, base = h - 16;
+  g.fillStyle = "#fffa"; g.fillRect(w - 28, base - alt, 14, alt);
+  g.fillStyle = "#ff5d5d"; g.fillRect(w - 28, base - alt, 14, alt*.2);
+  g.fillStyle = "#14121f"; g.fillRect(w - 34, base - alt * Math.min(eu.a, LIMITE)/LIMITE - 3, 26, 6);
+  if (eu.caiu) { g.textAlign = "center"; g.font = "bold 26px system-ui"; g.strokeStyle = "#14121f"; g.lineWidth = 5; g.strokeText(eu.motivo, w/2, h*.4); g.fillStyle = "#ffd23f"; g.fillText(eu.motivo, w/2, h*.4); }
+}
+
+let antes = performance.now();
+function loop(agora) {
+  const dt = Math.min((agora - antes) / 1000, .05);
+  antes = agora;
+  if (fase === "contagem") {
+    const resta = 3 - Math.floor((agora - inicioContagem) / 1000);
+    if (resta > 0) msg("Prepara... " + resta);
+    else { fase = "jogando"; eu.espera = 0; msg("VAI! Dá o grau!"); }
+  }
+  if (fase === "jogando") {
+    fisica(dt);
+    if (!eu.caiu) eu.d += dt * 17;
+    if (eu.caiu && !solo && fase === "esperando") msg(eu.motivo + " Esperando o adversário cair...");
+    else if (agora - ultimoEnvio > 60) { ultimoEnvio = agora; enviarEstado(); }
+  }
+  if (eu && $("jogo").classList.contains("on")) desenhar(dt);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function apertar(qual, v) {
+  if (qual === "a") {
+    acel = v;
+    if (v && solo && fase === "fim") iniciarRound(1);
+  } else freio = v;
+}
+for (const [id, q] of [["acel","a"], ["freio","f"]]) {
+  const b = $(id);
+  b.onpointerdown = e => { e.preventDefault(); b.setPointerCapture(e.pointerId); apertar(q, true); };
+  b.onpointerup = b.onpointercancel = b.onlostpointercapture = () => apertar(q, false);
+  b.oncontextmenu = e => e.preventDefault();
+}
+const teclas = {KeyW:"a", ArrowUp:"a", Space:"a", KeyS:"f", ArrowDown:"f"};
+addEventListener("keydown", e => { if (teclas[e.code] && !e.ctrlKey && !e.metaKey && $("jogo").classList.contains("on")) { e.preventDefault(); if (!e.repeat) apertar(teclas[e.code], true); } });
+addEventListener("keyup", e => { if (teclas[e.code]) apertar(teclas[e.code], false); });
+// sair da aba no meio do round conta como queda
+document.addEventListener("visibilitychange", () => { acel = freio = false; if (document.hidden && fase === "jogando") cair("Saiu da tela!"); });
+
+$("treino").onclick = () => { sair(); solo = true; host = false; rival = null; eu = novoJogador($("nome").value.trim() || "Você"); tela("jogo"); iniciarRound(1); };
+$("revanche").onclick = () => { round = 0; proximoRound(); };
+$("copiar").onclick = () => navigator.clipboard?.writeText($("codigo").textContent).then(() => $("copiar").textContent = "COPIADO ✓");
+document.querySelectorAll(".voltar").forEach(b => b.onclick = () => sair());
+</script>
+</body>
+</html>
